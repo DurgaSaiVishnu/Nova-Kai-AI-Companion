@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "companion"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["google-genai", "python-dotenv", "PySide6", "numpy", "sounddevice",
+                "webrtcvad-wheels", "faster-whisper", "edge-tts", "mss", "send2trash", "websocket-client", "live2d-py", "nvidia-cublas-cu12; sys_platform == 'win32'",
+                "nvidia-cudnn-cu12==9.*; sys_platform == 'win32'", "pywinauto; sys_platform == 'win32'"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
