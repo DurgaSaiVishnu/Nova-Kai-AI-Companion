@@ -3,7 +3,7 @@ import logging
 
 from . import config
 from .brain import Brain
-from .llm import GeminiProvider
+from .llm import build_provider
 from .memory import Memory
 from .tools import ToolRegistry, default_tools
 
@@ -16,7 +16,7 @@ def main():
 
     tools = ToolRegistry(default_tools(), lambda q: input(f"{q} [y/N] ").lower() == "y")
     try:
-        llm = GeminiProvider(config.API_KEY, config.MODEL)
+        llm = build_provider(config.LLM, config.API_KEY, config.MODEL, config.OLLAMA_MODEL)
     except RuntimeError as exc:
         raise SystemExit(str(exc))
     brain = Brain(llm, Memory(config.DB_PATH), tools, config.personality())

@@ -8,7 +8,9 @@ ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(ROOT / ".env")
 
 API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-MODEL = os.getenv("GEMINI_MODEL","") or "gemini-3.8-flash"
+MODEL = os.getenv("GEMINI_MODEL", "") or "gemini-3.1-flash-lite"
+LLM = os.getenv("LLM", "auto").strip().lower()  # auto, gemini or ollama
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "") or "qwen3.5:4b"
 AUTO_APPROVE = os.getenv("AUTO_APPROVE", "").strip().lower() == "true"
 CHARACTER = os.getenv("CHARACTER", "kai").strip().lower()
 NAME = "Nova" if CHARACTER == "nova" else "Kai"

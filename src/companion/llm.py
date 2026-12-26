@@ -1,5 +1,10 @@
 """LLM providers. To add one, write a class with the same reply() method."""
+import base64
+import json
+import logging
+import time
 from typing import Protocol
+from urllib.request import Request, urlopen
 
 from . import desktop
 from .tools import ToolRegistry
@@ -15,21 +20,22 @@ class GeminiProvider:
 
         if not api_key:
             raise RuntimeError("GEMINI_API_KEY is empty. Add it to the .env file.")
-        self.client = genai.Client(api_key=api_key)
+        # a time limit, so a stalled request can't leave "Working" on screen forever
+        self.client = genai.Client(api_key=api_key, http_options={"timeout": 45000})
         self.model = model
 
     def _generate(self, contents, settings):
         """Retries rate limits and server errors; F12 ends the wait."""
         from google.genai import errors
 
-        for delay in (5, 15, 30, None):
-            if desktop.stopped.is_set():
+        for delay in (2, 5, None):
+            if settings.tools and desktop.stopped.is_set():
                 return None
             try:
                 return self.client.models.generate_content(
                     model=self.model, contents=contents, config=settings)
             except errors.APIError as exc:
-                if delay is None or exc.code not in (429, 500, 503):
+                if delay is None or exc.code not in (500, 503):
                     raise
                 desktop.stopped.wait(delay)
 
@@ -72,3 +78,83 @@ class GeminiProvider:
             contents.append(types.Content(role="user", parts=parts))
             if desktop.stopped.is_set():
                 return "Okay, stopped."
+
+
+class OllamaProvider:
+    """A model running on your own PC: no key, no quota."""
+
+    def __init__(self, model: str, url: str = "http://localhost:11434/api/chat"):
+        self.model, self.url = model, url
+
+    def _chat(self, messages, tools) -> dict:
+        body = {"model": self.model, "messages": messages, "stream": False,
+                "think": False, "keep_alive": "30m", "options": {"num_ctx": 8192}}
+        if tools:
+            body["tools"] = tools
+        request = Request(self.url, json.dumps(body).encode(),
+                          {"Content-Type": "application/json"})
+        with urlopen(request, timeout=180) as response:
+            return json.load(response)["message"]
+
+    def reply(self, system, history, tools):
+        messages = [{"role": "system", "content": system}]
+        messages += [{"role": role, "content": text} for role, text in history]
+        declared = [{"type": "function", "function": {
+            "name": t.name, "description": t.description, "parameters": t.parameters}}
+            for t in tools.tools.values()]
+        while not (declared and desktop.stopped.is_set()):
+            message = self._chat(messages, declared)
+            calls = message.get("tool_calls")
+            if not calls:
+                return message.get("content") or "Done, but I have nothing to add."
+            messages.append(message)
+            for call in calls:
+                name = call["function"]["name"]
+                result = tools.execute(name, call["function"].get("arguments") or {})
+                image = result if isinstance(result, bytes) else None
+                messages.append({"role": "tool", "tool_name": name,
+                                 "content": "Screenshot follows" if image else result})
+                if image:
+                    messages.append({"role": "user", "content": "The screenshot.",
+                                     "images": [base64.b64encode(image).decode()]})
+        return "Okay, stopped."
+
+
+class _Counting:
+    """Wraps the tools to know whether anything was already done."""
+
+    def __init__(self, registry):
+        self.registry, self.tools, self.used = registry, registry.tools, False
+
+    def execute(self, name, args):
+        self.used = True
+        return self.registry.execute(name, args)
+
+
+class FallbackProvider:
+    """Uses the first model; if it fails, the second, and stays there for a while."""
+
+    def __init__(self, first, second, rest_seconds: int = 600):
+        self.first, self.second, self.rest = first, second, rest_seconds
+        self.skip_until = 0.0
+
+    def reply(self, system, history, tools):
+        if time.monotonic() >= self.skip_until:
+            counted = _Counting(tools)
+            try:
+                return self.first.reply(system, history, counted)
+            except Exception as exc:
+                logging.warning("online model failed, using the local one: %s", exc)
+                self.skip_until = time.monotonic() + self.rest
+                if counted.used:  # don't repeat actions that already happened
+                    return ("The online model failed partway through. Check what got done, "
+                            "then ask me again and I'll use the local model.")
+        return self.second.reply(system, history, tools)
+
+
+def build_provider(kind: str, api_key: str, gemini_model: str, ollama_model: str):
+    local = OllamaProvider(ollama_model)
+    if kind == "ollama" or (kind == "auto" and not api_key):
+        return local
+    online = GeminiProvider(api_key, gemini_model)
+    return online if kind == "gemini" else FallbackProvider(online, local)
