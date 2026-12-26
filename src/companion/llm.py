@@ -2,6 +2,7 @@
 import base64
 import json
 import logging
+import threading
 import time
 from typing import Protocol
 from urllib.request import Request, urlopen
@@ -15,20 +16,21 @@ class LLMProvider(Protocol):
 
 
 class GeminiProvider:
-    def __init__(self, api_key: str, model: str, ):
+    def __init__(self, api_key: str, model: str, fast: bool = False):
         from google import genai
 
         if not api_key:
             raise RuntimeError("GEMINI_API_KEY is empty. Add it to the .env file.")
         # a time limit, so a stalled request can't leave "Working" on screen forever
-        self.client = genai.Client(api_key=api_key, http_options={"timeout": 45000})
+        self.client = genai.Client(api_key=api_key, http_options={"timeout": 12000 if fast else 45000})
+        self.delays = (None,) if fast else (2, 5, None)
         self.model = model
 
     def _generate(self, contents, settings):
         """Retries rate limits and server errors; F12 ends the wait."""
         from google.genai import errors
 
-        for delay in (2, 5, None):
+        for delay in self.delays:
             if settings.tools and desktop.stopped.is_set():
                 return None
             try:
@@ -39,7 +41,7 @@ class GeminiProvider:
                     raise
                 desktop.stopped.wait(delay)
 
-    def reply(self, system, history, tools):
+    def reply(self, system, history, tools, image=None):
         from google.genai import types
 
         contents = [
@@ -47,6 +49,8 @@ class GeminiProvider:
                           parts=[types.Part(text=text)])
             for role, text in history
         ]
+        if image:
+            contents[-1].parts.append(types.Part.from_bytes(data=image, mime_type="image/png"))
         declarations = [
             types.FunctionDeclaration(name=t.name, description=t.description,
                                       parameters_json_schema=t.parameters)
@@ -80,11 +84,35 @@ class GeminiProvider:
                 return "Okay, stopped."
 
 
+def written_call(text: str, names) -> list | None:
+    """Small models sometimes type the call out. Accept it only if it is the whole reply."""
+    body = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```")
+    body = body.replace("<tool_call>", "").replace("</tool_call>", "").strip()
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    if isinstance(data, dict) and data.get("name") in names \
+            and isinstance(data.get("arguments"), dict):
+        return [{"function": data}]
+    return None
+
+
 class OllamaProvider:
     """A model running on your own PC: no key, no quota."""
 
     def __init__(self, model: str, url: str = "http://localhost:11434/api/chat"):
         self.model, self.url = model, url
+
+    def warm_up(self) -> None:
+        """Load the model in the background so the first switch isn't slow."""
+        def load():
+            try:
+                self._chat([], [])
+            except Exception as exc:
+                logging.warning("local model not ready: %s", exc)
+
+        threading.Thread(target=load, daemon=True).start()
 
     def _chat(self, messages, tools) -> dict:
         body = {"model": self.model, "messages": messages, "stream": False,
@@ -96,15 +124,18 @@ class OllamaProvider:
         with urlopen(request, timeout=180) as response:
             return json.load(response)["message"]
 
-    def reply(self, system, history, tools):
+    def reply(self, system, history, tools, image=None):
         messages = [{"role": "system", "content": system}]
         messages += [{"role": role, "content": text} for role, text in history]
+        if image:
+            messages[-1]["images"] = [base64.b64encode(image).decode()]
         declared = [{"type": "function", "function": {
             "name": t.name, "description": t.description, "parameters": t.parameters}}
             for t in tools.tools.values()]
         while not (declared and desktop.stopped.is_set()):
             message = self._chat(messages, declared)
-            calls = message.get("tool_calls")
+            calls = message.get("tool_calls") or written_call(
+                message.get("content") or "", tools.tools)
             if not calls:
                 return message.get("content") or "Done, but I have nothing to add."
             messages.append(message)
@@ -134,27 +165,31 @@ class _Counting:
 class FallbackProvider:
     """Uses the first model; if it fails, the second, and stays there for a while."""
 
-    def __init__(self, first, second, rest_seconds: int = 600):
+    def __init__(self, first, second, rest_seconds: int = 1800):
         self.first, self.second, self.rest = first, second, rest_seconds
         self.skip_until = 0.0
 
-    def reply(self, system, history, tools):
+    def reply(self, system, history, tools, image=None):
+        extra = {"image": image} if image else {}
         if time.monotonic() >= self.skip_until:
             counted = _Counting(tools)
             try:
-                return self.first.reply(system, history, counted)
+                return self.first.reply(system, history, counted, **extra)
             except Exception as exc:
                 logging.warning("online model failed, using the local one: %s", exc)
                 self.skip_until = time.monotonic() + self.rest
                 if counted.used:  # don't repeat actions that already happened
                     return ("The online model failed partway through. Check what got done, "
                             "then ask me again and I'll use the local model.")
-        return self.second.reply(system, history, tools)
+        return self.second.reply(system, history, tools, **extra)
 
 
 def build_provider(kind: str, api_key: str, gemini_model: str, ollama_model: str):
     local = OllamaProvider(ollama_model)
     if kind == "ollama" or (kind == "auto" and not api_key):
+        local.warm_up()
         return local
-    online = GeminiProvider(api_key, gemini_model)
-    return online if kind == "gemini" else FallbackProvider(online, local)
+    if kind == "gemini":
+        return GeminiProvider(api_key, gemini_model)
+    local.warm_up()
+    return FallbackProvider(GeminiProvider(api_key, gemini_model, fast=True), local)

@@ -1,15 +1,19 @@
 import html
 import logging
+import os
+import time
 import re
 import threading
 from pathlib import Path
 
 from PySide6.QtCore import QThread, QTimer, Signal
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QCheckBox, QHBoxLayout, QListWidget, QListWidgetItem, QApplication, QLabel, QLineEdit, QMessageBox,
                                QPushButton, QTextEdit, QVBoxLayout, QWidget)
 
 from . import config, desktop
 from .stage import StageBar
+from .camera import Camera, change, latest
 from .tools import PERMISSIONS
 from .avatar import Avatar
 from .vts import VTubeLink
@@ -61,6 +65,20 @@ class IdleWorker(QThread):
             logging.exception("could not start a conversation")
 
 
+class CameraWorker(QThread):
+    done = Signal(str, str)
+
+    def __init__(self, brain, image):
+        super().__init__()
+        self.brain, self.image = brain, image
+
+    def run(self):
+        try:
+            self.done.emit(*self.brain.see(self.image))
+        except Exception:
+            logging.exception("camera reaction failed")
+
+
 class Window(QWidget):
     ask = Signal(str, object)
     heard = Signal(str)
@@ -110,6 +128,13 @@ class Window(QWidget):
         for widget in (*([] if live else [self.avatar]), self.log, self.entry, self.mic, stop, self.voice_replies, self.status):
             layout.addWidget(widget)
         self.mic.toggled.connect(self.toggle_mic)
+        self.camera_box, self.preview = QCheckBox("Camera reactions"), QLabel()
+        self.preview.hide()
+        layout.addWidget(self.camera_box)
+        layout.addWidget(self.preview)
+        self.camera = Camera(self.camera_frame)
+        self.camera_box.toggled.connect(self.toggle_camera)
+        self.seen, self.last_reaction = b"", 0.0
         self.stage = StageBar(self)
         stage_button = QPushButton("Stage mode")
         stage_button.clicked.connect(self.stage.enter)
@@ -191,10 +216,41 @@ class Window(QWidget):
         if dialog.exec():
             self.brain.tools.allowed = {k for k, box in boxes.items() if box.isChecked()}
 
+    def toggle_camera(self, on):
+        if on and "camera" not in self.brain.tools.allowed:
+            if not self.confirm_now(PERMISSIONS["camera"] + ". Allow?"):
+                return self.camera_box.setChecked(False)
+            self.brain.tools.allowed.add("camera")
+        if on and not self.camera.start():
+            self.status.setText("No camera found")
+            return self.camera_box.setChecked(False)
+        if not on:
+            self.camera.stop()
+        self.seen, self.last_reaction = b"", 0.0
+        self.preview.setVisible(on)
+
+    def confirm_now(self, question):
+        return QMessageBox.question(self, "Permission", question) == QMessageBox.Yes
+
+    def camera_frame(self, image, small):
+        """React when the picture changes noticeably, at most every CAMERA_SECONDS."""
+        self.preview.setPixmap(QPixmap.fromImage(image.scaledToWidth(180)))
+        wait = int(os.getenv("CAMERA_SECONDS", "30"))
+        thinking = getattr(self, "watcher", None) is not None and self.watcher.isRunning()
+        if (self.busy or thinking or self.entry.text() or self.speaker.level() > 0
+                or time.monotonic() - self.last_reaction < wait
+                or (self.seen and change(self.seen, small) < 12)):
+            return
+        self.seen, self.last_reaction = small, time.monotonic()
+        self.watcher = CameraWorker(self.brain, latest())
+        self.watcher.done.connect(self.idle_remark)
+        self.watcher.start()
+
     def check_stop(self):
         if desktop.f12_down() and (self.busy or self.mic.isChecked()):
             desktop.stopped.set()
             self.brain.tools.allowed.clear()
+            self.camera_box.setChecked(False)
             self.pending.clear()
             self.mic.setChecked(False)
             self.speaker.stop()

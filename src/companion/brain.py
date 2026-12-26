@@ -1,6 +1,7 @@
 import re
 
 from . import desktop
+from .calc import normalise
 from .llm import LLMProvider
 from .memory import Memory
 from .tools import ToolRegistry
@@ -9,7 +10,8 @@ from .tools import ToolRegistry
 TASK_RULES = """
 To search the web, open_website with a search URL. To use a page or app:
 list_controls, click the field or button, type_text, then press_keys enter.
-To close something, use close_window.
+To close an app, use close_app. For sums, use calculate.
+To write code or text in VS Code, call write_in_vscode once with the whole file.
 For tasks with several steps: work out the steps, then do with as few calls as possible.
 Put every button you can into one click_control call. Don't list controls you
 already know, and check the result only once, at the end. If something fails, try a different way.
@@ -29,10 +31,61 @@ def split_mood(text: str) -> tuple[str, str]:
     return found[1].lower(), clean.strip()
 
 
+POLITE = (r"^(?:(?:hey|ok|okay)\b[, ]*)?(?:(?:nova|kai)\b[, ]*)?"
+          r"(?:(?:can|could|will) you |i want you to |i need you to )?(?:please )?")
+NOT_AN_APP = {"then", "new", "file", "folder", "tab", "this", "that", "it", "apps",
+              "video", "website", "in", "on", "everything", "type", "write", "search",
+              "play", "send", "go", "create", "make", "delete", "save", "close", "open", "say"}
+
+
+def quick_commands(text: str) -> list[tuple[str, dict]]:
+    """'open X' and 'close X and Y' need no AI: instant, and the same every time."""
+    said = re.sub(POLITE, "", text.strip().lower()).rstrip(" .!?")
+    said = re.sub(r"[ ,]*\bplease$", "", said)
+    sum_text = re.sub(r"^(?:open (?:the )?calculator and )?(?:calculate|compute|work out|what is|what's)? ?", "", said)
+    sum_ = normalise(re.sub(r" (?:in|on|using) (?:the )?calculator$", "", sum_text))
+    if sum_:
+        return [("calculate", {"expression": sum_})]
+    tab = re.fullmatch(r"close (?:the |my )?(.*?) ?tabs?(?: (?:in|on|of) (?:the )?brave(?: browser)?)?",
+                       said)
+    if tab:
+        name = tab[1].strip()
+        if name in ("", "this", "current"):
+            return [("close_tab", {"name": ""})]
+        if name in ("other", "all other", "all the other"):
+            return [("close_tab", {"name": "others"})]
+        if "brave" not in name.split() and not name.startswith("all"):
+            return [("close_tab", {"name": name})]
+    found = re.fullmatch(r"(open|launch|start|close|quit|exit|kill|shut down) (.{2,60})", said)
+    if not found:
+        return []
+    tool = "open_app" if found[1] in ("open", "launch", "start") else "close_app"
+    names = []
+    for part in re.split(r",| and ", found[2]):
+        part = re.sub(r"^(?:all )?(?:of )?(?:the )?(?:(?:windows|tabs) (?:of|in) )?(?:the |my )?",
+                      "", part.strip())
+        part = re.sub(r"(?: (?:app|windows?|tabs|completely|now))+$", "", part)
+        words = set(part.split())
+        if not words or len(words) > 3 or words & NOT_AN_APP or "." in part \
+                or part in ("all", "windows", "window"):
+            return []  # anything more involved goes to the model
+        names.append(part)
+    return [(tool, {"name": n}) for n in names]
+
+
 class Brain:
     mood = "neutral"  # feeling of the latest reply
     def __init__(self, llm: LLMProvider, memory: Memory, tools: ToolRegistry, system: str):
         self.llm, self.memory, self.tools, self.system = llm, memory, tools, system
+
+    def see(self, image: bytes) -> tuple[str, str]:
+        """React to a webcam snapshot. No tools."""
+        history = self.memory.recent(6) + [
+            ("user", "(Live webcam snapshot. React in one short sentence to what I'm doing "
+                     "or showing. Don't identify me or judge my looks.)")]
+        no_tools = ToolRegistry([], lambda q: False)
+        return split_mood(self.llm.reply(self.system + MOOD_RULE, history, no_tools,
+                                         image=image))
 
     def initiate(self) -> tuple[str, str]:
         """Say something without being asked. No tools."""
@@ -41,8 +94,25 @@ class Brain:
         no_tools = ToolRegistry([], lambda q: False)
         return split_mood(self.llm.reply(self.system + MOOD_RULE, history, no_tools))
 
+    def quick(self, text: str) -> str | None:
+        """Runs plain open/close commands directly. None means: ask the model."""
+        results = []
+        for name, args in quick_commands(text):
+            result = self.tools.execute(name, args)
+            if name == "open_app" and not results and result.startswith(("Error", "Several")):
+                return None
+            if name == "close_app" and "seem to be open" in result:  # maybe it's a tab
+                tab = self.tools.execute("close_tab", args)
+                if not tab.startswith("Error"):
+                    result = tab
+            results.append(result.removeprefix("Error: "))
+        return " ".join(results) or None
+
     def side_chat(self, text: str, task: str) -> tuple[str, str]:
         """A quick reply without tools while a task is still running."""
+        result = self.quick(text)  # open and close work even while busy
+        if result:
+            return "happy", result
         system = (self.system + f"\nYou are busy doing this task: {task!r}. Answer briefly. "
                   "If the message asks for another action, reply with exactly LATER."
                   + MOOD_RULE)
@@ -53,6 +123,12 @@ class Brain:
     def chat(self, text: str) -> str:
         desktop.stopped.clear()
         self.tools.failures.clear()
+        result = self.quick(text)
+        if result:
+            self.mood = "happy"
+            self.memory.add("user", text)
+            self.memory.add("assistant", result)
+            return result
         history = self.memory.recent() + [("user", text)]
         answer = self.llm.reply(self.system + TASK_RULES + MOOD_RULE, history, self.tools)
         # Saved only after success, so a failed call leaves no half turn.

@@ -1,4 +1,6 @@
 """Find and click real buttons and menus through Windows UI Automation."""
+import time
+
 from . import desktop
 
 CLICKABLE = {"Button", "MenuItem", "TabItem", "ListItem", "CheckBox",
@@ -42,3 +44,50 @@ def click_control(window: str, names: str) -> str:
         except Exception:
             target.click_input()
     return f"Clicked {names}. Check the result, then tell the user."
+
+
+def matching_tabs(tabs: list[tuple[str, bool]], name: str) -> list[int]:
+    """Which tabs to close. tabs = [(title, is_active)]; name may be a word or 'others'."""
+    if name == "others":
+        return [i for i, (_, active) in enumerate(tabs) if not active]
+    return [i for i, (title, _) in enumerate(tabs) if name.lower() in title.lower()]
+
+
+def _in_page(control) -> bool:
+    """Websites have their own 'tabs'; only the browser's tab strip counts."""
+    parent = control.parent()
+    while parent is not None:
+        if parent.element_info.control_type == "Document":
+            return True
+        parent = parent.parent()
+    return False
+
+
+def close_tab(name: str) -> str:
+    """Close Brave tabs. Empty name = the current tab."""
+    windows = desktop.app_windows("brave", desktop._windows(), desktop.program_of)
+    if not windows:
+        return "Error: Brave isn't open"
+    if not name.strip():
+        desktop.press_keys(f"#{windows[0][0]}", "ctrl+w")
+        return "Closed the current tab."
+    import comtypes
+    comtypes.CoInitialize()
+    from pywinauto import Desktop
+
+    closed = []
+    for hwnd, _ in windows[:1] if name == "others" else windows:
+        window = Desktop(backend="uia").window(handle=hwnd)
+        tabs = [t for t in window.descendants(control_type="TabItem") if not _in_page(t)]
+        info = [(t.window_text(), bool(t.is_selected())) for t in tabs]
+        for i in matching_tabs(info, name):
+            if desktop.stopped.is_set():
+                return "Stopped by the user (F12)."
+            tabs[i].select()
+            time.sleep(0.05)
+            if tabs[i].is_selected():  # never press Ctrl+W on the wrong tab
+                desktop.press_keys(f"#{hwnd}", "ctrl+w")
+                closed.append(info[i][0])
+    if not closed:
+        return f"Error: no Brave tab matches '{name}'"
+    return f"Closed {len(closed)} tab{'s' if len(closed) > 1 else ''}."

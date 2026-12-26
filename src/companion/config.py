@@ -14,7 +14,7 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "") or "qwen3.5:4b"
 AUTO_APPROVE = os.getenv("AUTO_APPROVE", "").strip().lower() == "true"
 CHARACTER = os.getenv("CHARACTER", "kai").strip().lower()
 NAME = "Nova" if CHARACTER == "nova" else "Kai"
-VOICE = os.getenv("TTS_VOICE") or ("en-US-AnaNeural" if NAME == "Nova" else "en-US-GuyNeural")
+VOICE = os.getenv("TTS_VOICE") or ("en-US-AvaNeural" if NAME == "Nova" else "en-US-AndrewNeural")
 IDLE_SECONDS = int(os.getenv("IDLE_SECONDS", "180"))  # 0 = never talk first
 VTS = os.getenv("VTS", "").strip().lower() == "true"
 LIVE2D_MODEL = os.getenv("LIVE2D_MODEL", "").strip().strip('"')

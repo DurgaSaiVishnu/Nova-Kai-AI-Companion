@@ -170,6 +170,46 @@ def sentences(text: str) -> list[str]:
     return [s for s in re.split(r"(?<=[.!?])\s+|\n+", text) if any(c.isalnum() for c in s)]
 
 
+def tone(mood: str, name: str) -> tuple[str, str]:
+    """Kai speaks lower and a bit slower than the plain voice, whatever the mood."""
+    rate, pitch = TONES.get(mood, ("+0%", "+0Hz"))
+    slower, lower = (-6, -10) if name == "Kai" else (0, 0)
+    slower += int(os.getenv("TTS_SPEED", "25"))  # percent faster; adjust in .env
+    return f"{int(rate[:-1]) + slower:+d}%", f"{int(pitch[:-2]) + lower:+d}Hz"
+
+
+def tighten(samples, rate=24000, longest=0.12):
+    """Shorten every silent stretch (commas, full stops, clip edges) to `longest` seconds."""
+    import numpy as np
+
+    step = rate // 100  # 10 ms blocks
+    keep, quiet, limit = [], 0, int(longest * 100)
+    for i in range(0, len(samples), step):
+        block = samples[i:i + step]
+        quiet = quiet + 1 if np.abs(block).max() < 0.012 else 0
+        if quiet <= limit:
+            keep.append(block)
+    return np.concatenate(keep) if keep else samples
+
+
+def pieces(text: str) -> list[str]:
+    """Like sentences(), but a long opening is cut at its first comma to start sooner."""
+    parts = sentences(text)
+    if parts and len(parts[0]) > 40:
+        cut = re.search(r"(?<=.{8})[,;:]\s+", parts[0])
+        if cut:
+            parts[0:1] = [parts[0][:cut.end()].strip(), parts[0][cut.end():]]
+    return parts
+
+
+def warm_up() -> None:
+    """The first import of these takes seconds, so do it at launch."""
+    try:
+        import av, edge_tts, sounddevice  # noqa: F401
+    except Exception:
+        log.warning("speech libraries not ready", exc_info=True)
+
+
 class Speaker:
     """Interruptible speech. stop() cancels both pending and playing audio."""
 
@@ -177,6 +217,7 @@ class Speaker:
         self.generation = 0
         self.lock = threading.Lock()
         self.levels, self.started = [], 0.0
+        threading.Thread(target=warm_up, daemon=True).start()
 
     def stop(self):
         with self.lock:
@@ -202,7 +243,11 @@ class Speaker:
             import edge_tts
             import sounddevice as sd
 
-            rate, pitch = TONES.get(mood, ("+0%", "+0Hz"))
+            rate, pitch = tone(mood, config.NAME)
+            # your own adjustment on top of the mood, e.g. TTS_RATE=-8 TTS_PITCH=-4
+            default = (-5, -3) if config.NAME == "Nova" else (0, 0)
+            rate = f"{int(rate.rstrip('%')) + int(os.getenv('TTS_RATE', default[0])):+d}%"
+            pitch = f"{int(pitch.rstrip('Hz')) + int(os.getenv('TTS_PITCH', default[1])):+d}Hz"
             # don't read code blocks or markdown symbols aloud
             text = "".join(text.split("```")[::2]).replace("*", "").replace("#", "")
 
@@ -215,20 +260,24 @@ class Speaker:
 
             def produce():
                 try:
-                    for part in sentences(text):
+                    for part in pieces(text):
                         if generation != self.generation:
                             break
-                        ready.put(decode_mp3(asyncio.run(synthesize(part))))
+                        ready.put(tighten(decode_mp3(asyncio.run(synthesize(part)))))
                 except Exception:
                     log.exception("speech synthesis failed")
                 finally:
                     ready.put(None)
 
+            asked, first = time.monotonic(), True
             threading.Thread(target=produce, daemon=True).start()
             while (samples := ready.get()) is not None:
                 with self.lock:
                     if generation == self.generation:  # else just drain the queue
                         sd.play(samples, 24000)
+                        if first:
+                            log.info("voice started after %.1f s", time.monotonic() - asked)
+                            first = False
                         self.levels, self.started = envelope(samples), time.monotonic()
                 end = time.monotonic() + len(samples) / 24000
                 while generation == self.generation and time.monotonic() < end:

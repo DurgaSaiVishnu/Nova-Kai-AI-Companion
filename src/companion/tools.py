@@ -10,13 +10,14 @@ from typing import Callable
 from urllib.parse import quote_plus
 from urllib.request import Request, urlopen
 
-from . import apps, config, controls, desktop, files
+from . import apps, calc, camera, config, editor, controls, desktop, files
 
 log = logging.getLogger(__name__)
 
 
 # What the launch screen offers
 PERMISSIONS = {
+    "camera": "Look through your webcam (pictures go to the AI model)",
     "apps": "Open and close apps, click, type and press keys",
     "screen": "Take screenshots (sent to Google)",
     "web": "Open websites",
@@ -26,9 +27,9 @@ PERMISSIONS = {
     "send": "Send messages, submit and post",
     "system": "Install, uninstall, reset, and click OK / Yes / Allow",
 }
-CATEGORY = {"look_at_screen": "screen", "open_website": "web", "play_youtube": "web", "save_file": "files",
+CATEGORY = {"look_at_camera": "camera", "look_at_screen": "screen", "open_website": "web", "play_youtube": "web", "save_file": "files",
             "make_folder": "files", "read_file": "files", "list_files": "files",
-            "delete_path": "delete"}
+            "delete_path": "delete", "write_in_vscode": "files"}
 CLICKS = {"pay": r"buy|pay|purchase|order|checkout",
           "send": r"send|submit|post|publish|share",
           "delete": r"delete|remove|discard|empty|don.t save",
@@ -56,7 +57,7 @@ def needed(name: str, args: dict) -> set[str]:
                   if re.search(rf"\b({words})\b", clicked, re.IGNORECASE)}
     if name == "press_keys" and risky_keys(args):
         needs.add("delete" if "delete" in str(args.get("keys", "")).lower() else "send")
-    if name == "save_file":
+    if name in ("save_file", "write_in_vscode"):
         try:
             if files.resolve(args.get("path", "")).exists():
                 needs.add("replace")
@@ -122,7 +123,10 @@ def open_app(name: str) -> str:
     """Reuse the app's window if it is already open."""
     hwnd = desktop.app_window(name)
     if hwnd:
-        desktop.focus_window(f"#{hwnd}")
+        try:
+            desktop.focus_window(f"#{hwnd}")
+        except Exception:
+            return f"{name} is already open; click it on the taskbar"
         return f"{name} was already open; switched to window #{hwnd}"
     return open_new_window(name)
 
@@ -196,6 +200,11 @@ def default_tools() -> list[Tool]:
              controls.list_controls),
         Tool("press_keys", "Press a key or shortcut in a window, e.g. enter, ctrl+l, pagedown",
              _schema(window="Part of its title", keys="Like ctrl+s"), desktop.press_keys, True),
+        Tool("close_app", "Close an app completely (all its windows)",
+             _schema(name="App name, e.g. brave"), desktop.close_app, True),
+        Tool("close_tab", "Close Brave browser tabs",
+             _schema(name="Word in the tab title, 'others', or empty for the current tab"),
+             controls.close_tab, True),
         Tool("close_window", "Close an app or window", _schema(window="Part of its title"),
              desktop.close_window, True),
         Tool("click_control", "Click one or more buttons that are visible now, in order",
@@ -215,5 +224,13 @@ def default_tools() -> list[Tool]:
              files.list_files, True),
         Tool("play_youtube", "Play a video or song on YouTube. Use this for any play request",
              _schema(query="What to play"), play_youtube, True),
+        Tool("look_at_camera", "See the user through the webcam right now", _schema(),
+             camera.latest, True),
+        Tool("write_in_vscode", "Create a file, open it in VS Code and write it while the user "
+             "watches. Use for any request to write code or text in VS Code",
+             _schema(path="e.g. Desktop/hello.py", content="The whole file"),
+             editor.write_in_vscode, True),
+        Tool("calculate", "Do a sum and show it in Calculator",
+             _schema(expression="e.g. 12*8"), calc.calculate),
         Tool("get_time", "Get the current date and time", _schema(), get_time),
     ]

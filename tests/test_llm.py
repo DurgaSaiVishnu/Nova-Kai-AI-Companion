@@ -28,3 +28,25 @@ def test_falls_back_without_repeating_actions():
     registry = ToolRegistry([Tool("t", "", {}, lambda: "ok")], lambda q: True)
     assert FallbackProvider(Broken(False), Local()).reply("", [], registry) == "local"
     assert "partway" in FallbackProvider(Broken(True), Local()).reply("", [], registry)
+
+
+def test_chat_still_answers_after_stop():
+    from companion import desktop
+
+    provider = OllamaProvider("x")
+    provider._chat = lambda messages, tools: {"content": "hello"}
+    desktop.stopped.set()
+    try:
+        assert provider.reply("", [("user", "hi")], ToolRegistry([], lambda q: True)) == "hello"
+    finally:
+        desktop.stopped.clear()
+
+
+def test_written_tool_call():
+    from companion.llm import written_call
+
+    text = '{"name": "open_app", "arguments": {"name": "Discord"}}'
+    assert written_call(text, {"open_app"})[0]["function"]["name"] == "open_app"
+    assert written_call("```json\n" + text + "\n```", {"open_app"})
+    assert written_call("Sure! " + text, {"open_app"}) is None
+    assert written_call(text, set()) is None

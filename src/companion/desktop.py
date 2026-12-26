@@ -1,5 +1,7 @@
 """Windows desktop actions: list/focus windows, type text, screenshot, F12 check."""
 import ctypes
+import os
+import subprocess
 import threading
 import time
 
@@ -94,6 +96,10 @@ def _focus(title: str) -> int:
     user32.SetForegroundWindow(hwnd)
     user32.keybd_event(0x12, 0, 2, 0)
     time.sleep(0.1)
+    if user32.GetForegroundWindow() != matches[0][0]:
+        user32.ShowWindow(hwnd, 6)
+        user32.ShowWindow(hwnd, 9)
+        time.sleep(0.3)
     if user32.GetForegroundWindow() != matches[0][0]:
         raise RuntimeError("Windows did not allow switching to that window")
     return matches[0][0]
@@ -263,3 +269,65 @@ def face_is_fullscreen() -> bool:
 
 def key_down(code: int) -> bool:
     return bool(_user32().GetAsyncKeyState(code) & 0x8000)
+
+
+ALIASES = {"brave browser": "brave", "google chrome": "chrome", "edge": "msedge",
+           "microsoft edge": "msedge", "vscode": "code", "vs code": "code",
+           "file explorer": "explorer", "visual studio code": "code", "word": "winword", "powerpoint": "powerpnt", "brave": "brave"}
+# These hide in the tray when "closed", so their background program is ended too
+TRAY = {"discord", "spotify", "steam", "telegram", "whatsapp"}
+
+
+def program_of(hwnd) -> str:
+    """Name of the program that owns a window, e.g. 'brave'."""
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    pid = ctypes.c_ulong()
+    _user32().GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))
+    handle = kernel32.OpenProcess(0x1000, False, pid.value)
+    if not handle or pid.value == os.getpid():
+        return ""
+    path, size = ctypes.create_unicode_buffer(520), ctypes.c_ulong(520)
+    kernel32.QueryFullProcessImageNameW(ctypes.c_void_p(handle), 0, path, ctypes.byref(size))
+    kernel32.CloseHandle(ctypes.c_void_p(handle))
+    return path.value.rsplit("\\", 1)[-1].lower().removesuffix(".exe")
+
+
+# Safe to end outright: browsers restore their tabs, the rest save as they go
+
+
+def app_windows(name: str, windows: list, program) -> list:
+    """Every window belonging to an app, by program name or the end of its title."""
+    wanted = name.lower().strip()
+    exe = ALIASES.get(wanted, wanted)
+    return [(h, t) for h, t in windows
+            if t not in ("Program Manager", "Companion", FACE)
+            and ((exe and program(h).startswith(exe)) or t.lower() == wanted or t.lower().endswith("- " + wanted))]
+
+
+# Safe to force: browsers restore their tabs, and chat or music apps keep nothing unsaved
+FORCE = TRAY | {"brave", "chrome", "msedge", "firefox", "opera"}
+
+
+def close_app(name: str) -> str:
+    """Close every window of an app, without fixed waiting."""
+    wanted = name.lower().strip()
+    exe = ALIASES.get(wanted, wanted)
+    found = app_windows(name, _windows(), program_of)
+    for hwnd, _ in found:
+        _user32().PostMessageW(ctypes.c_void_p(hwnd), 0x10, 0, 0)  # WM_CLOSE
+    left = found
+    for _ in range(10):  # returns as soon as the windows are gone, 1 s at most
+        if not left:
+            break
+        time.sleep(0.1)
+        left = app_windows(name, _windows(), program_of)
+    if exe in FORCE:  # also ends background and tray processes
+        done = subprocess.run(["taskkill", "/F", "/T", "/IM", f"{exe}.exe"],
+                              capture_output=True)
+        if done.returncode == 0:
+            return f"Closed {name}."
+        left = app_windows(name, _windows(), program_of)
+    if left:
+        return f"{name} is still open. It may be asking to save: {left[0][1]}"
+    return f"Closed {name}." if found else f"Error: {name} doesn't seem to be open"
