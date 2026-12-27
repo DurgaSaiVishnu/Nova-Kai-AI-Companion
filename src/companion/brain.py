@@ -1,7 +1,9 @@
+import os
 import re
 
 from . import desktop
 from .calc import normalise
+from .router import Sentences, needs_tools
 from .llm import LLMProvider
 from .memory import Memory
 from .tools import ToolRegistry
@@ -42,6 +44,19 @@ def quick_commands(text: str) -> list[tuple[str, dict]]:
     """'open X' and 'close X and Y' need no AI: instant, and the same every time."""
     said = re.sub(POLITE, "", text.strip().lower()).rstrip(" .!?")
     said = re.sub(r"[ ,]*\bplease$", "", said)
+    full = re.fullmatch(r"(?:open|launch) (.{2,40}?) (?:in )?(?:full ?screen|maximi[sz]ed)", said)
+    if full:
+        return [("open_fullscreen", {"name": full[1]})]
+    folder = re.fullmatch(r"(?:go to|open|show)(?: me)? (?:the |my )?(downloads|documents|desktop|pictures|music|videos)(?: folder)?", said)
+    if folder:
+        return [("open_folder", {"name": folder[1]})]
+    sound = re.fullmatch(r"(?:turn (?:the )?)?volume (up|down)|turn (up|down) the volume|(mute|unmute)", said)
+    if sound:
+        return [("volume", {"change": sound[1] or sound[2] or "mute"})]
+    if said in ("come back", "show yourself"):
+        return [("show_face", {})]
+    if said in ("what time is it", "what's the time", "what's the date"):
+        return [("get_time", {})]
     sum_text = re.sub(r"^(?:open (?:the )?calculator and )?(?:calculate|compute|work out|what is|what's)? ?", "", said)
     sum_ = normalise(re.sub(r" (?:in|on|using) (?:the )?calculator$", "", sum_text))
     if sum_:
@@ -71,6 +86,14 @@ def quick_commands(text: str) -> list[tuple[str, dict]]:
             return []  # anything more involved goes to the model
         names.append(part)
     return [(tool, {"name": n}) for n in names]
+
+
+def language_rule(text: str) -> str:
+    """Said on every turn, so earlier chat in the other language doesn't take over."""
+    telugu = os.getenv("WHISPER_LANGUAGE") == "te" or any("\u0c00" <= c <= "\u0c7f" for c in text)
+    if telugu:
+        return "\nReply in Telugu, in Telugu script."
+    return "\nReply in English."
 
 
 class Brain:
@@ -120,7 +143,7 @@ class Brain:
         no_tools = ToolRegistry([], lambda q: False)
         return split_mood(self.llm.reply(system, history, no_tools))
 
-    def chat(self, text: str) -> str:
+    def chat(self, text: str, on_sentence=None) -> str:
         desktop.stopped.clear()
         self.tools.failures.clear()
         result = self.quick(text)
@@ -129,8 +152,15 @@ class Brain:
             self.memory.add("user", text)
             self.memory.add("assistant", result)
             return result
-        history = self.memory.recent() + [("user", text)]
-        answer = self.llm.reply(self.system + TASK_RULES + MOOD_RULE, history, self.tools)
+        if on_sentence and not needs_tools(text):  # plain talk: small prompt, streamed
+            stream = Sentences(on_sentence)
+            history = self.memory.recent(8) + [("user", text)]
+            answer = self.llm.reply(self.system + MOOD_RULE + language_rule(text), history,
+                                    ToolRegistry([], lambda q: False), on_text=stream.feed)
+            stream.finish()
+        else:
+            history = self.memory.recent(12) + [("user", text)]
+            answer = self.llm.reply(self.system + TASK_RULES + MOOD_RULE + language_rule(text), history, self.tools)
         # Saved only after success, so a failed call leaves no half turn.
         self.mood, answer = split_mood(answer)
         self.memory.add("user", text)

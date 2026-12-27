@@ -10,7 +10,8 @@ from typing import Callable
 from urllib.parse import quote_plus
 from urllib.request import Request, urlopen
 
-from . import apps, calc, camera, config, editor, controls, desktop, files
+from .windows import manager
+from . import system, apps, calc, camera, config, editor, controls, desktop, files
 
 log = logging.getLogger(__name__)
 
@@ -29,7 +30,7 @@ PERMISSIONS = {
 }
 CATEGORY = {"look_at_camera": "camera", "look_at_screen": "screen", "open_website": "web", "play_youtube": "web", "save_file": "files",
             "make_folder": "files", "read_file": "files", "list_files": "files",
-            "delete_path": "delete", "write_in_vscode": "files"}
+            "delete_path": "delete", "open_folder": "files", "write_in_vscode": "files"}
 CLICKS = {"pay": r"buy|pay|purchase|order|checkout",
           "send": r"send|submit|post|publish|share",
           "delete": r"delete|remove|discard|empty|don.t save",
@@ -64,6 +65,10 @@ def needed(name: str, args: dict) -> set[str]:
         except ValueError:
             pass  # save_file itself reports the problem
     return needs
+
+
+LAUNCHERS = {"open_app", "open_new_window", "open_website", "play_youtube", "open_folder",
+             "open_fullscreen", "focus_window", "write_in_vscode", "calculate"}
 
 
 @dataclass
@@ -109,7 +114,12 @@ class ToolRegistry:
             return "Stopped by the user (F12)."
         try:
             log.info("tool %s %s", name, args)
-            result = tool.run(**args)
+            if name in LAUNCHERS:  # one place moves the avatar out of the way
+                with manager.stepping_aside() as outcome:
+                    result = tool.run(**args)
+                    outcome["ok"] = not str(result).startswith(("Error", "Several"))
+            else:
+                result = tool.run(**args)
             if isinstance(result, str) and result.startswith("Error:"):
                 self.failures[call] = self.failures.get(call, 0) + 1
             return result
@@ -135,14 +145,14 @@ def open_new_window(name: str) -> str:
     target = config.apps().get(name.lower())
     if target:  # your own shortcuts in config/apps.json come first
         os.startfile(shutil.which(target) or target)  # Windows only
-        return f"Opened {name}"
+        return system.confirm_open(name)
     found = apps.match(name, apps.installed())
     if not found:
         return f"Error: no installed app matches '{name}'"
     if len(found) > 1:
         return f"Several apps match, ask which one: {', '.join(found[:10])}"
     os.startfile("shell:AppsFolder\\" + apps.installed()[found[0]])
-    return f"Opened {found[0]}"
+    return system.confirm_open(found[0])
 
 
 def open_website(url: str) -> str:
@@ -232,5 +242,11 @@ def default_tools() -> list[Tool]:
              editor.write_in_vscode, True),
         Tool("calculate", "Do a sum and show it in Calculator",
              _schema(expression="e.g. 12*8"), calc.calculate),
+        Tool("open_folder", "Show a folder in File Explorer",
+             _schema(name="e.g. Downloads or Documents/College"), system.open_folder, True),
+        Tool("open_fullscreen", "Open an app maximised and hide the avatar",
+             _schema(name="App name"), system.open_fullscreen),
+        Tool("show_face", "Bring the avatar window back", _schema(), system.show_face),
+        Tool("volume", "Change the volume", _schema(change="up, down or mute"), system.volume),
         Tool("get_time", "Get the current date and time", _schema(), get_time),
     ]

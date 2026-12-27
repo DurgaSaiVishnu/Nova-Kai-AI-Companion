@@ -6,13 +6,17 @@ import re
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QThread, QTimer, Signal
+from PySide6.QtCore import QSettings, QThread, QTimer, Signal
 from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QCheckBox, QHBoxLayout, QListWidget, QListWidgetItem, QApplication, QLabel, QLineEdit, QMessageBox,
+from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QCheckBox, QHBoxLayout, QListWidget, QListWidgetItem, QApplication, QLabel, QLineEdit, QMessageBox,
                                QPushButton, QTextEdit, QVBoxLayout, QWidget)
 
 from . import config, desktop
 from .stage import StageBar
+from .subtitles import Subtitles, kai_rect
+from .windows import manager
+from .brain import quick_commands
+from .router import needs_tools
 from .camera import Camera, change, latest
 from .tools import PERMISSIONS
 from .avatar import Avatar
@@ -23,6 +27,7 @@ from .voice import Listener, Speaker
 class Worker(QThread):
     """Runs one chat turn off the UI thread so the window never freezes."""
     done = Signal(str)
+    sentence = Signal(str, str)
 
     def __init__(self, brain, text):
         super().__init__()
@@ -30,7 +35,7 @@ class Worker(QThread):
 
     def run(self):
         try:
-            self.done.emit(self.brain.chat(self.text))
+            self.done.emit(self.brain.chat(self.text, self.sentence.emit))
         except Exception as exc:
             logging.exception("chat failed")
             self.done.emit(f"[error] {exc}")
@@ -135,7 +140,23 @@ class Window(QWidget):
         self.camera = Camera(self.camera_frame)
         self.camera_box.toggled.connect(self.toggle_camera)
         self.seen, self.last_reaction = b"", 0.0
+        self.language = QComboBox()
+        self.language.addItem("Speak: English", "en")
+        self.language.addItem("Speak: తెలుగు (Telugu)", "te")
+        os.environ["WHISPER_LANGUAGE"] = "en"  # every launch starts in English
+        self.language.currentIndexChanged.connect(
+            lambda _: os.environ.update(WHISPER_LANGUAGE=self.language.currentData()))
+        layout.addWidget(self.language)
         self.stage = StageBar(self)
+        self.seen_launches = 0
+        where = QSettings("Companion", "Kai")
+        self.restoreGeometry(where.value("geometry", self.saveGeometry()))
+        if os.getenv("SUBTITLES", "true").lower() == "true":
+            self.subtitles = Subtitles(
+                self.speaker, lambda: kai_rect(self))
+            screen = QApplication.primaryScreen()
+            screen.availableGeometryChanged.connect(self.sync_subtitles)
+            screen.logicalDotsPerInchChanged.connect(self.sync_subtitles)
         stage_button = QPushButton("Stage mode")
         stage_button.clicked.connect(self.stage.enter)
         layout.addWidget(stage_button)
@@ -246,6 +267,31 @@ class Window(QWidget):
         self.watcher.done.connect(self.idle_remark)
         self.watcher.start()
 
+    def sync_subtitles(self, *_):
+        if hasattr(self, "subtitles"):
+            self.subtitles.tick()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        self.sync_subtitles()  # minimise and restore take effect at once
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self.sync_subtitles()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.sync_subtitles()
+
+    def closeEvent(self, event):
+        QSettings("Companion", "Kai").setValue("geometry", self.saveGeometry())
+        self.stage.follow.stop()
+        if self.stage.isVisible():
+            self.stage.leave()
+        if hasattr(self, "subtitles"):
+            self.subtitles.close()
+        super().closeEvent(event)
+
     def check_stop(self):
         if desktop.f12_down() and (self.busy or self.mic.isChecked()):
             desktop.stopped.set()
@@ -299,6 +345,10 @@ class Window(QWidget):
         self.avatar.mood = "thinking"
         self.worker = Worker(self.brain, text)
         self.worker.done.connect(self.receive)
+        self.worker.sentence.connect(self.speak_part)
+        self.voice_feed = None
+        if self.voice_replies.isChecked() and needs_tools(text) and not quick_commands(text):
+            self.speaker.say("On it.")
         self.worker.start()
 
     def talk_first(self):
@@ -335,20 +385,30 @@ class Window(QWidget):
 
     def receive(self, answer):
         self.busy = False
-        if not self.stage.isVisible():  # the stage bar is already on top
-            self.showNormal()
-            self.raise_()
-            self.activateWindow()
+        launched, self.seen_launches = manager.launches != self.seen_launches, manager.launches
+        if launched:  # leave the new app in front; never stay maximised
+            if self.isMaximized():
+                self.showNormal()
         self.reply(answer, "sad" if answer.startswith("[error]") else self.brain.mood)
         self.status.setText("Listening" if self.mic.isChecked() else "Ready")
         self.next_pending()
+
+    def speak_part(self, mood, text):
+        if self.voice_replies.isChecked():
+            if self.voice_feed is None:
+                self.voice_feed = self.speaker.stream(mood)
+            self.avatar.mood = mood
+            self.voice_feed.put(text)
 
     def reply(self, answer, mood):
         self.show_line(config.NAME, answer)
         self.stage.answered(answer)
         self.avatar.mood = mood
         QTimer.singleShot(8000, self.rest_face)
-        if self.voice_replies.isChecked() and not answer.startswith("[error]"):
+        if getattr(self, "voice_feed", None):  # already being spoken
+            self.voice_feed.put(None)
+            self.voice_feed = None
+        elif self.voice_replies.isChecked() and not answer.startswith("[error]"):
             self.speaker.say(answer, mood)
 
     def next_pending(self):

@@ -105,13 +105,100 @@ def load_model(status):
         return WhisperModel("small", device="cpu", compute_type="int8")
 
 
+def language() -> str | None:
+    """"auto" lets Whisper detect English or Telugu for each sentence."""
+    chosen = os.getenv("WHISPER_LANGUAGE", "en").strip().lower()
+    return None if chosen == "auto" else chosen
+
+
+def is_telugu(text: str) -> bool:
+    return any("\u0c00" <= c <= "\u0c7f" for c in text)
+
+
+def voice_for(text: str) -> str:
+    """English voices can't read Telugu script, so switch for those sentences."""
+    if is_telugu(text):
+        return os.getenv("TTS_VOICE_TELUGU") or (
+            "te-IN-ShrutiNeural" if config.NAME == "Nova" else "te-IN-MohanNeural")
+    return config.VOICE
+
+
+def wav_bytes(samples) -> bytes:
+    import wave
+
+    import numpy as np
+
+    out = io.BytesIO()
+    with wave.open(out, "wb") as file:
+        file.setnchannels(1)
+        file.setsampwidth(2)
+        file.setframerate(RATE)
+        file.writeframes((np.clip(samples, -1, 1) * 32767).astype(np.int16).tobytes())
+    return out.getvalue()
+
+
+def transcribe_telugu(samples) -> str:
+    """Gemini hears Telugu far better than the local model. Audio goes to Google."""
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=config.API_KEY, http_options={"timeout": 20000})
+    response = client.models.generate_content(model=config.MODEL, contents=[
+        types.Part.from_bytes(data=wav_bytes(samples), mime_type="audio/wav"),
+        "Transcribe this speech. It is mainly Telugu: write Telugu words in Telugu script "
+        "and keep English words such as app names in English. Reply with only the words."])
+    return (response.text or "").strip()
+
+
+_telugu = None
+
+
+def telugu_model():
+    """Loaded on first Telugu speech only: GPU if there is room, otherwise CPU."""
+    global _telugu
+    if _telugu is None:
+        import numpy as np
+        from faster_whisper import WhisperModel
+
+        name = os.getenv("TELUGU_MODEL", "itsskofficial/livewhisper-te-medium")
+        try:
+            _telugu = WhisperModel(name, device="cuda", compute_type="int8_float16")
+            list(_telugu.transcribe(np.zeros(RATE, np.float32), language="te")[0])
+        except Exception:
+            log.warning("Telugu model on CPU (slower)", exc_info=True)
+            _telugu = WhisperModel(name, device="cpu", compute_type="int8")
+    return _telugu
+
+
 def transcribe(model, samples) -> str:
+    online = os.getenv("TELUGU_STT", "local").lower() == "gemini"
+    if language() == "te" and not online:
+        try:
+            parts, _ = telugu_model().transcribe(
+                samples, language="te", beam_size=5, without_timestamps=True,
+                condition_on_previous_text=False)
+            text = " ".join(p.text.strip() for p in parts).strip()
+            log.info("heard (Telugu model): %s", text)
+            return text
+        except Exception:
+            log.exception("Telugu model failed, using the general one")
+    if language() == "te" and online and config.API_KEY:
+        try:
+            text = transcribe_telugu(samples)
+            log.info("heard (Gemini): %s", text)
+            return text
+        except Exception as exc:
+            log.warning("Gemini transcription failed, using the local model: %s", exc)
     parts, _ = model.transcribe(
-        samples, language=os.getenv("WHISPER_LANGUAGE", "en"), beam_size=5,
+        samples, language=language(), beam_size=5,
         vad_filter=True, condition_on_previous_text=False,
-        hotwords="Nova, YouTube, Chrome, Calculator, Notepad, VS Code, Spotify")
+        hotwords=None if language() == "te" else
+        "Nova, YouTube, Chrome, Calculator, Notepad, VS Code, Spotify")
     # drop guesses made from noise or music
-    return " ".join(p.text.strip() for p in parts if p.no_speech_prob < 0.6).strip()
+    limit = 0.9 if language() == "te" else 0.6  # Telugu often scores as "not speech"
+    text = " ".join(p.text.strip() for p in parts if p.no_speech_prob < limit).strip()
+    log.info("heard (local, %s): %s", language(), text)
+    return text
 
 
 class Listener(threading.Thread):
@@ -173,8 +260,11 @@ def sentences(text: str) -> list[str]:
 def tone(mood: str, name: str) -> tuple[str, str]:
     """Kai speaks lower and a bit slower than the plain voice, whatever the mood."""
     rate, pitch = TONES.get(mood, ("+0%", "+0Hz"))
+    if os.getenv("TTS_MOOD", "true").strip().lower() == "false":
+        rate, pitch = "+0%", "+0Hz"  # same voice whatever the mood
     slower, lower = (-6, -10) if name == "Kai" else (0, 0)
     slower += int(os.getenv("TTS_SPEED", "25"))  # percent faster; adjust in .env
+    lower += int(os.getenv("TTS_PITCH", "0"))  # higher sounds younger
     return f"{int(rate[:-1]) + slower:+d}%", f"{int(pitch[:-2]) + lower:+d}Hz"
 
 
@@ -210,19 +300,51 @@ def warm_up() -> None:
         log.warning("speech libraries not ready", exc_info=True)
 
 
+def offline_speech(text: str):
+    """The voice built into Windows: no internet needed. Returns 24 kHz samples."""
+    import subprocess
+    import tempfile
+    import wave
+    from xml.sax.saxutils import escape
+
+    import numpy as np
+
+    female = config.NAME == "Nova"
+    ssml = ('<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="en-US">'
+            f'<prosody pitch="{"+25%" if female else "-5%"}">{escape(text)}</prosody></speak>')
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "speech.wav")
+        # fixed script: the words to speak arrive on stdin, never inside the command
+        script = (
+            "[Console]::InputEncoding=[Text.Encoding]::UTF8;"
+            "Add-Type -AssemblyName System.Speech;"
+            "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+            f"$s.SelectVoiceByHints('{'Female' if female else 'Male'}');"
+            "$f=New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(24000,16,1);"
+            "$s.SetOutputToWaveFile($env:SPEECH_FILE,$f);"
+            "$s.SpeakSsml([Console]::In.ReadToEnd());$s.Dispose()")
+        subprocess.run(["powershell", "-NoProfile", "-Command", script],
+                       input=ssml.encode("utf-8"), env={**os.environ, "SPEECH_FILE": path},
+                       capture_output=True, timeout=30, check=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        with wave.open(path, "rb") as file:
+            data = file.readframes(file.getnframes())
+    return np.frombuffer(data, np.int16).astype(np.float32) / 32768
+
+
 class Speaker:
     """Interruptible speech. stop() cancels both pending and playing audio."""
 
     def __init__(self):
         self.generation = 0
         self.lock = threading.Lock()
-        self.levels, self.started = [], 0.0
+        self.levels, self.started, self.captions = [], 0.0, []
         threading.Thread(target=warm_up, daemon=True).start()
 
     def stop(self):
         with self.lock:
             self.generation += 1
-            self.levels = []
+            self.levels, self.captions = [], []
             try:
                 import sounddevice as sd
                 sd.stop()
@@ -235,10 +357,19 @@ class Speaker:
         return levels[i] if i < len(levels) else 0.0
 
     def say(self, text: str, mood: str = "neutral"):
-        self.stop()
-        threading.Thread(target=self._say, args=(text, self.generation, mood), daemon=True).start()
+        feed = self.stream(mood)
+        feed.put(text)
+        feed.put(None)
 
-    def _say(self, text, generation, mood):
+    def stream(self, mood: str = "neutral") -> queue.Queue:
+        """Put sentences in as they arrive, then None."""
+        self.stop()
+        feed = queue.Queue()
+        threading.Thread(target=self._say, args=(iter(feed.get, None), self.generation, mood),
+                         daemon=True).start()
+        return feed
+
+    def _say(self, texts, generation, mood):
         try:
             import edge_tts
             import sounddevice as sd
@@ -248,22 +379,32 @@ class Speaker:
             default = (-5, -3) if config.NAME == "Nova" else (0, 0)
             rate = f"{int(rate.rstrip('%')) + int(os.getenv('TTS_RATE', default[0])):+d}%"
             pitch = f"{int(pitch.rstrip('Hz')) + int(os.getenv('TTS_PITCH', default[1])):+d}Hz"
-            # don't read code blocks or markdown symbols aloud
-            text = "".join(text.split("```")[::2]).replace("*", "").replace("#", "")
 
-            voice = config.VOICE
             ready = queue.Queue(maxsize=2)  # synthesize ahead while playing
 
             async def synthesize(part) -> bytes:
-                chunks = edge_tts.Communicate(part, voice, rate=rate, pitch=pitch).stream()
+                chunks = edge_tts.Communicate(part, voice_for(part), rate=rate, pitch=pitch).stream()
                 return b"".join([c["data"] async for c in chunks if c["type"] == "audio"])
 
             def produce():
                 try:
-                    for part in pieces(text):
-                        if generation != self.generation:
-                            break
-                        ready.put(tighten(decode_mp3(asyncio.run(synthesize(part)))))
+                    online = True
+                    for text in texts:
+                        # don't read code blocks or markdown symbols aloud
+                        text = "".join(text.split("```")[::2]).replace("*", "").replace("#", "")
+                        for part in pieces(text):
+                            if generation != self.generation:
+                                break
+                            samples = None
+                            if online:
+                                try:
+                                    samples = decode_mp3(asyncio.run(synthesize(part)))
+                                except Exception as exc:
+                                    log.warning("online voice unavailable, using Windows: %s", exc)
+                                    online = False  # don't wait again for this reply
+                            if samples is None:
+                                samples = offline_speech(part)
+                            ready.put((part, tighten(samples)))
                 except Exception:
                     log.exception("speech synthesis failed")
                 finally:
@@ -271,10 +412,12 @@ class Speaker:
 
             asked, first = time.monotonic(), True
             threading.Thread(target=produce, daemon=True).start()
-            while (samples := ready.get()) is not None:
+            while (item := ready.get()) is not None:
+                part, samples = item
                 with self.lock:
                     if generation == self.generation:  # else just drain the queue
                         sd.play(samples, 24000)
+                        self.captions.append((part, time.monotonic(), len(samples) / 24000))
                         if first:
                             log.info("voice started after %.1f s", time.monotonic() - asked)
                             first = False

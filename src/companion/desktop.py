@@ -1,10 +1,12 @@
 """Windows desktop actions: list/focus windows, type text, screenshot, F12 check."""
 import ctypes
+import logging
 import os
 import subprocess
 import threading
 import time
 
+face_hidden = False  # True while an app is full screen
 stopped = threading.Event()  # set by F12, cleared at the start of each turn
 
 
@@ -238,22 +240,20 @@ def unpin_face() -> None:
 
 
 def place_on_face(box_hwnd: int) -> bool:
-    """Keep the small box at the bottom of VTube Studio, with no z-order fighting."""
+    """Move our own box to the bottom of the avatar. Never touches VTube Studio."""
     face = _face()
     if face is None:
         return False
     user32, box = _user32(), ctypes.c_void_p(box_hwnd)
     if user32.IsIconic(face):
-        user32.ShowWindow(face, 4)
+        return True  # leave it minimised; the box stays where it is
     target, own = (ctypes.c_long * 4)(), (ctypes.c_long * 4)()
     user32.GetWindowRect(face, target)
     user32.GetWindowRect(box, own)
     x = (target[0] + target[2] - (own[2] - own[0])) // 2
     y = target[3] - (own[3] - own[1]) - 8
     if (x, y) != (own[0], own[1]):
-        user32.SetWindowPos(box, None, x, y, 0, 0, 0x15)  # move only
-    # slide VTube Studio directly *under* the box, so the box is never covered
-    user32.SetWindowPos(face, box, 0, 0, 0, 0, 0x13)
+        user32.SetWindowPos(box, ctypes.c_void_p(-1), x, y, 0, 0, 0x11)
     return True
 
 
@@ -331,3 +331,36 @@ def close_app(name: str) -> str:
     if left:
         return f"{name} is still open. It may be asking to save: {left[0][1]}"
     return f"Closed {name}." if found else f"Error: {name} doesn't seem to be open"
+
+
+def log_failure(message: str) -> None:
+    logging.getLogger(__name__).exception(message)
+
+
+def shrink_face() -> bool:
+    """Put VTube Studio in the bottom-right corner, on top, and check that it got there."""
+    user32, hwnd = _user32(), _face()
+    if hwnd is None:
+        return False
+    area = (ctypes.c_long * 4)()
+    user32.SystemParametersInfoW(48, 0, area, 0)  # screen minus taskbar
+    left, top, right, bottom = area
+    w, h = int((right - left) * 0.24), int((bottom - top) * 0.42)
+    for attempt in (1, 2):
+        for _ in range(3):  # minimised-then-maximised needs two restores
+            if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
+                user32.ShowWindow(hwnd, 9)
+        user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), right - w, bottom - h, w, h, 0x60)
+        time.sleep(0.3)
+        rect = (ctypes.c_long * 4)()
+        user32.GetWindowRect(hwnd, rect)
+        if rect[2] - rect[0] <= (right - left) * 0.4:
+            return True
+        if attempt == 1:  # Unity fullscreen ignores resizing: Alt+Enter leaves it
+            user32.SetForegroundWindow(hwnd)
+            for code, flag in ((0x12, 0), (0x0D, 0), (0x0D, 2), (0x12, 2)):
+                user32.keybd_event(code, 0, flag, 0)
+            time.sleep(1)
+    log = logging.getLogger(__name__)
+    log.warning("VTube Studio would not shrink; it is %sx%s", rect[2] - rect[0], rect[3] - rect[1])
+    return False

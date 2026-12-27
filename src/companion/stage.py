@@ -4,6 +4,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QMessageBox, QPushButton, QWidget
 
 from . import desktop
+from .windows import manager
 
 
 class StageBar(QWidget):
@@ -36,17 +37,15 @@ class StageBar(QWidget):
         self.entry.setPlaceholderText(answer[:60] if answer.startswith("[error]") else "Message...")
 
     def enter(self):
+        desktop.face_hidden = False
         self.show()
-        if not desktop.pin_face(0, move=True):  # once: small window, bottom right
+        if not manager.enter_compact():
             self.hide()
-            QMessageBox.information(self.window_, "Stage mode", "Open VTube Studio first.")
+            QMessageBox.information(
+                self.window_, "Stage mode",
+                "Open VTube Studio first, with fullscreen turned off in its settings.")
             return
         desktop.place_on_face(int(self.winId()))
-        if desktop.face_is_fullscreen():
-            QMessageBox.information(
-                None, "VTube Studio is fullscreen",
-                "Turn off fullscreen in VTube Studio's settings, then enter Stage mode again.")
-            return self.leave()
         self.follow.start(300)
         self.window_.mic.setChecked(True)  # F9 works while you're in any app
         self.window_.hide()

@@ -41,7 +41,7 @@ class GeminiProvider:
                     raise
                 desktop.stopped.wait(delay)
 
-    def reply(self, system, history, tools, image=None):
+    def reply(self, system, history, tools, image=None, on_text=None):
         from google.genai import types
 
         contents = [
@@ -104,6 +104,27 @@ class OllamaProvider:
     def __init__(self, model: str, url: str = "http://localhost:11434/api/chat"):
         self.model, self.url = model, url
 
+    def _stream(self, messages, on_text) -> str:
+        body = {"model": self.model, "messages": messages, "stream": True,
+                "think": False, "keep_alive": "30m", "options": {"num_ctx": 8192}}
+        request = Request(self.url, json.dumps(body).encode(),
+                          {"Content-Type": "application/json"})
+        started, text = time.monotonic(), ""
+        with urlopen(request, timeout=180) as response:
+            for line in response:
+                data = json.loads(line)
+                delta = data.get("message", {}).get("content", "")
+                if delta and not text:
+                    logging.info("first token after %.2f s", time.monotonic() - started)
+                text += delta
+                on_text(delta)
+                if data.get("done"):
+                    logging.info("model load %.1f s, prompt %s tokens, total %.1f s",
+                                 data.get("load_duration", 0) / 1e9,
+                                 data.get("prompt_eval_count"),
+                                 time.monotonic() - started)
+        return text
+
     def warm_up(self) -> None:
         """Load the model in the background so the first switch isn't slow."""
         def load():
@@ -124,7 +145,7 @@ class OllamaProvider:
         with urlopen(request, timeout=180) as response:
             return json.load(response)["message"]
 
-    def reply(self, system, history, tools, image=None):
+    def reply(self, system, history, tools, image=None, on_text=None):
         messages = [{"role": "system", "content": system}]
         messages += [{"role": role, "content": text} for role, text in history]
         if image:
@@ -132,6 +153,8 @@ class OllamaProvider:
         declared = [{"type": "function", "function": {
             "name": t.name, "description": t.description, "parameters": t.parameters}}
             for t in tools.tools.values()]
+        if on_text and not declared:
+            return self._stream(messages, on_text)
         while not (declared and desktop.stopped.is_set()):
             message = self._chat(messages, declared)
             calls = message.get("tool_calls") or written_call(
@@ -169,8 +192,10 @@ class FallbackProvider:
         self.first, self.second, self.rest = first, second, rest_seconds
         self.skip_until = 0.0
 
-    def reply(self, system, history, tools, image=None):
+    def reply(self, system, history, tools, image=None, on_text=None):
         extra = {"image": image} if image else {}
+        if on_text:
+            extra["on_text"] = on_text
         if time.monotonic() >= self.skip_until:
             counted = _Counting(tools)
             try:

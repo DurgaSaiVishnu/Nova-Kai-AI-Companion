@@ -44,16 +44,20 @@ class Camera(QObject):
 
     def frame(self, video) -> None:
         global _snapshot
-        if time.monotonic() - self.last < 1:  # one frame a second is plenty
+        now = time.monotonic()
+        if now - getattr(self, "shown", 0.0) < 1 / 15:  # smooth preview, 15 a second
             return
+        self.shown = now
         image = video.toImage()
         if image.isNull():
             return
-        self.last = time.monotonic()
-        image = image.scaledToWidth(512, Qt.SmoothTransformation)
-        buffer = QBuffer()
-        buffer.open(QIODevice.WriteOnly)
-        image.save(buffer, "PNG")
-        _snapshot = bytes(buffer.data())
-        small = image.scaled(32, 24).convertToFormat(QImage.Format_Grayscale8)
-        self.on_frame(image, bytes(small.constBits()))
+        image = image.scaledToWidth(512, Qt.FastTransformation)
+        if now - self.last >= 1:  # the copy for the AI is only needed once a second
+            self.last = now
+            buffer = QBuffer()
+            buffer.open(QIODevice.WriteOnly)
+            image.save(buffer, "PNG")
+            _snapshot = bytes(buffer.data())
+            small = image.scaled(32, 24).convertToFormat(QImage.Format_Grayscale8)
+            self.small = bytes(small.constBits())
+        self.on_frame(image, self.small)

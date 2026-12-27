@@ -46,6 +46,12 @@ def authenticate(ws) -> None:
         raise RuntimeError("VTube Studio rejected the plugin")
 
 
+def pick_hotkey(mood: str, hotkeys: list[dict], mapping: dict) -> dict | None:
+    """config/expressions.json wins; otherwise a hotkey with the mood in its name."""
+    wanted = mapping.get(mood, mood).lower()
+    return next((h for h in hotkeys if wanted and wanted in h["name"].lower()), None)
+
+
 class VTubeLink(threading.Thread):
     def __init__(self, level, mood, on_connected):
         super().__init__(daemon=True)
@@ -60,7 +66,19 @@ class VTubeLink(threading.Thread):
                 ws = websocket.create_connection(url, timeout=60)  # time to click Allow
                 authenticate(ws)
                 self.on_connected(True)
+                hotkeys = request(ws, "HotkeysInCurrentModelRequest", {})["availableHotkeys"]
+                log.info("model hotkeys: %s", [h["name"] for h in hotkeys])
+                file = config.ROOT / "config" / "expressions.json"
+                mapping = json.loads(file.read_text()) if file.exists() else {}
+                mood, active = None, None
                 while True:  # values expire after 1 s, so keep sending
+                    if self.mood() != mood:
+                        mood = self.mood()
+                        if active and active.get("type") == "ToggleExpression":
+                            request(ws, "HotkeyTriggerRequest", {"hotkeyID": active["hotkeyID"]})
+                        active = pick_hotkey(mood, hotkeys, mapping)
+                        if active:
+                            request(ws, "HotkeyTriggerRequest", {"hotkeyID": active["hotkeyID"]})
                     request(ws, "InjectParameterDataRequest",
                             {"parameterValues": parameters(self.mood(), self.level())})
                     time.sleep(0.04)
